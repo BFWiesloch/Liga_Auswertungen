@@ -1,2 +1,5 @@
 .streamlit/secrets.toml
 Spieltage_Auswertung_*.xlsx
+venv/
+.venv/
+__pycache__/
