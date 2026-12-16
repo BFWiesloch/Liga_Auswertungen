@@ -1,7 +1,11 @@
 import hmac
+import hashlib
 import io
+import json
 import os
+import platform
 import re
+import secrets
 import urllib.parse
 from datetime import datetime
 from pathlib import Path
@@ -15,6 +19,8 @@ import streamlit as st
 
 ANONYM_PLATZHALTER = "Anonym (keine Einw.)"
 SPIELART_OPTIONEN = ["Liga", "Test", "Freundsch."]
+IS_LOCAL = platform.system() == "Windows"
+LOKALER_DOWNLOAD_PFAD = os.path.join(os.path.expanduser("~"), "Downloads")
 
 DATEINAMEN_MANNSCHAFTEN: Dict[str, str] = {
     "Mannschaft 1": "Petanque_Liga_Daten_1.xlsx",
@@ -22,6 +28,13 @@ DATEINAMEN_MANNSCHAFTEN: Dict[str, str] = {
     "Mannschaft 3": "Petanque_Liga_Daten_3.xlsx",
     "Mannschaft 4": "Petanque_Liga_Daten_4.xlsx",
 }
+
+# ==============================================================================
+# PASSWORTSCHUTZ (EIGENE PASSWORTDATEI FÜR AUSWERTUNGSTOOL + ADMIN-RÜCKSETZEN)
+# ==============================================================================
+PASSWORT_DATEINAME_HIDRIVE = "Auswertungen_Passwoerter.json"
+PASSWORT_DATEI_LOKAL = os.path.join(LOKALER_DOWNLOAD_PFAD, PASSWORT_DATEINAME_HIDRIVE)
+PBKDF2_ITERATIONEN = 200_000
 
 
 def _normalisiere_datum_str(val) -> str:
@@ -93,14 +106,13 @@ def _to_plain_dict(obj):
     if isinstance(obj, dict):
         return {str(k): _to_plain_dict(v) for k, v in obj.items()}
     try:
-        # Streamlit AttrDict / Mapping
         return {str(k): _to_plain_dict(obj[k]) for k in obj.keys()}
     except Exception:
         return obj
 
 
-def _lade_toml_daten() -> Tuple[Optional[dict], Optional[str]]:
-    # Zuerst st.secrets nutzen, falls verfügbar (rekursiv in normale Dicts wandeln)
+@st.cache_data(ttl=120)
+def _lade_toml_daten_gecached() -> Tuple[Optional[dict], Optional[str]]:
     try:
         if hasattr(st, "secrets") and len(st.secrets) > 0:
             plain = _to_plain_dict(st.secrets)
@@ -120,6 +132,10 @@ def _lade_toml_daten() -> Tuple[Optional[dict], Optional[str]]:
             except Exception as exc:
                 st.warning(f"Konnte secrets.toml '{pfad}' nicht lesen: {exc}")
     return None, None
+
+
+def _lade_toml_daten() -> Tuple[Optional[dict], Optional[str]]:
+    return _lade_toml_daten_gecached()
 
 
 def _lade_hidrive_config(
@@ -149,47 +165,139 @@ def _lade_hidrive_config(
     return None, None
 
 
+def _erstelle_passwort_eintrag(klartext_pw: str) -> dict:
+    salt_hex = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac(
+        "sha256",
+        str(klartext_pw).encode("utf-8"),
+        bytes.fromhex(salt_hex),
+        PBKDF2_ITERATIONEN,
+    )
+    return {
+        "salt": salt_hex,
+        "hash": dk.hex(),
+        "iterations": PBKDF2_ITERATIONEN,
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+def _pruefe_passwort_eintrag(klartext_pw: str, eintrag: object) -> bool:
+    if not isinstance(eintrag, dict):
+        return False
+    salt_hex = str(eintrag.get("salt", "")).strip()
+    hash_hex = str(eintrag.get("hash", "")).strip()
+    if not salt_hex or not hash_hex:
+        return False
+    try:
+        iterationen = int(eintrag.get("iterations", PBKDF2_ITERATIONEN))
+        dk = hashlib.pbkdf2_hmac(
+            "sha256",
+            str(klartext_pw).encode("utf-8"),
+            bytes.fromhex(salt_hex),
+            iterationen,
+        )
+        return hmac.compare_digest(dk.hex(), hash_hex)
+    except Exception:
+        return False
+
+
+def _baue_hidrive_passwort_url(
+    toml_data: Optional[dict] = None,
+    toml_quelle: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[Dict[str, str]]]:
+    cfg, _ = _lade_hidrive_config(toml_data, toml_quelle)
+    if not cfg:
+        return None, None
+    url = f"{cfg['base_url']}/{urllib.parse.quote(PASSWORT_DATEINAME_HIDRIVE)}"
+    return url, cfg
+
+
+@st.cache_data(ttl=120)
+def _lade_cloud_passwoerter_gecached(pw_url: str, user: str, password: str) -> Tuple[dict, Optional[str]]:
+    try:
+        resp = requests.get(
+            pw_url,
+            auth=HTTPBasicAuth(user, password),
+            timeout=20,
+        )
+        if resp.status_code == 404:
+            return {}, None
+        resp.raise_for_status()
+        daten = json.loads(resp.content.decode("utf-8"))
+        if isinstance(daten, dict):
+            return daten, None
+        return {}, None
+    except Exception as exc:
+        return {}, str(exc)
+
+
+def _lade_cloud_passwoerter(
+    toml_data: Optional[dict] = None,
+    toml_quelle: Optional[str] = None,
+) -> dict:
+    pw_url, cfg = _baue_hidrive_passwort_url(toml_data, toml_quelle)
+    if pw_url and cfg:
+        daten, err = _lade_cloud_passwoerter_gecached(pw_url, cfg["user"], cfg["password"])
+        if err is None:
+            return daten
+    if os.path.exists(PASSWORT_DATEI_LOKAL):
+        try:
+            with open(PASSWORT_DATEI_LOKAL, "r", encoding="utf-8") as f:
+                daten = json.load(f)
+            if isinstance(daten, dict):
+                return daten
+        except Exception:
+            pass
+    return {}
+
+
+def _speichere_cloud_passwoerter(
+    daten_dict: dict,
+    toml_data: Optional[dict] = None,
+    toml_quelle: Optional[str] = None,
+) -> Tuple[bool, str]:
+    json_bytes = json.dumps(daten_dict, indent=2, ensure_ascii=False).encode("utf-8")
+    pw_url, cfg = _baue_hidrive_passwort_url(toml_data, toml_quelle)
+    if pw_url and cfg:
+        try:
+            resp = requests.put(
+                pw_url,
+                data=json_bytes,
+                auth=HTTPBasicAuth(cfg["user"], cfg["password"]),
+                headers={"Content-Type": "application/json; charset=utf-8"},
+                timeout=20,
+            )
+            resp.raise_for_status()
+            _lade_cloud_passwoerter_gecached.clear()
+            if IS_LOCAL:
+                try:
+                    os.makedirs(os.path.dirname(PASSWORT_DATEI_LOKAL), exist_ok=True)
+                    with open(PASSWORT_DATEI_LOKAL, "wb") as f:
+                        f.write(json_bytes)
+                except Exception:
+                    pass
+            return True, f"Passwort erfolgreich in eigener Datei auf IONOS HiDrive ('{PASSWORT_DATEINAME_HIDRIVE}') gespeichert!"
+        except Exception as exc:
+            return False, f"Fehler beim Speichern auf IONOS HiDrive: {exc}"
+
+    if IS_LOCAL:
+        try:
+            os.makedirs(os.path.dirname(PASSWORT_DATEI_LOKAL), exist_ok=True)
+            with open(PASSWORT_DATEI_LOKAL, "wb") as f:
+                f.write(json_bytes)
+            return True, f"HiDrive nicht konfiguriert – Passwort lokal in '{PASSWORT_DATEI_LOKAL}' gespeichert."
+        except Exception as exc:
+            return False, f"Fehler beim lokalen Speichern: {exc}"
+
+    return False, "IONOS HiDrive ist in den Streamlit Secrets nicht konfiguriert."
+
+
 def _extrahiere_passwort_regeln(toml_data: Optional[dict]) -> Tuple[List[str], Dict[str, str]]:
     admin_pws: List[str] = []
     team_pws: Dict[str, str] = {}
 
     if not isinstance(toml_data, dict):
         return admin_pws, team_pws
-
-    def _collect_pw_values(obj) -> None:
-        if isinstance(obj, str) and obj.strip():
-            admin_pws.append(obj.strip())
-        elif isinstance(obj, list):
-            for item in obj:
-                if isinstance(item, str) and item.strip():
-                    admin_pws.append(item.strip())
-        elif isinstance(obj, dict):
-            for v in obj.values():
-                if isinstance(v, str) and v.strip():
-                    admin_pws.append(v.strip())
-                elif isinstance(v, list):
-                    for item in v:
-                        if isinstance(item, str) and item.strip():
-                            admin_pws.append(item.strip())
-
-    for key in ["app_password", "admin_password", "admin_passwords", "master_password", "super_password"]:
-        if key in toml_data:
-            _collect_pw_values(toml_data.get(key))
-
-    for sec_key in ["auth", "admin", "admins", "app", "security", "passwords"]:
-        sec_val = toml_data.get(sec_key)
-        if isinstance(sec_val, dict):
-            for sub_key in [
-                "admin_password",
-                "admin_passwords",
-                "app_password",
-                "app_passwords",
-                "password",
-                "passwords",
-                "master_password",
-            ]:
-                if sub_key in sec_val:
-                    _collect_pw_values(sec_val.get(sub_key))
 
     for team_section_key in ["team_passwords", "teampassword", "team_password", "teampasswords"]:
         raw_team_pws = toml_data.get(team_section_key, {})
@@ -202,7 +310,8 @@ def _extrahiere_passwort_regeln(toml_data: Optional[dict]) -> Tuple[List[str], D
                     continue
                 k_str = str(m_key).strip()
                 if k_str.lower() in {"admin", "administrator", "root", "app"}:
-                    admin_pws.append(pw_str)
+                    if pw_str not in admin_pws:
+                        admin_pws.append(pw_str)
                 elif k_str in DATEINAMEN_MANNSCHAFTEN:
                     team_pws[k_str] = pw_str
                 elif k_str.isdigit() and f"Mannschaft {int(k_str)}" in DATEINAMEN_MANNSCHAFTEN:
@@ -214,33 +323,133 @@ def _extrahiere_passwort_regeln(toml_data: Optional[dict]) -> Tuple[List[str], D
                         if cand in DATEINAMEN_MANNSCHAFTEN:
                             team_pws[cand] = pw_str
 
+    legacy_pw = str(toml_data.get("app_password", "")).strip()
+    if legacy_pw and legacy_pw not in admin_pws:
+        admin_pws.append(legacy_pw)
+
     return admin_pws, team_pws
 
 
-def _pruefe_passwort(
-    passwort_eingabe: str,
-    admin_pws: List[str],
-    team_pws: Dict[str, str],
-) -> Tuple[bool, Set[str], str]:
-    if not (admin_pws or team_pws):
-        return True, set(DATEINAMEN_MANNSCHAFTEN.keys()), "Kein Passwort in secrets.toml hinterlegt"
-
-    pw = (passwort_eingabe or "").strip()
+def _pruefe_zugang_fuer_rolle(
+    rolle_key: str,
+    eingabe_pw: str,
+    toml_data: Optional[dict] = None,
+    toml_quelle: Optional[str] = None,
+) -> bool:
+    pw = str(eingabe_pw or "")
     if not pw:
-        return False, set(), "Bitte Passwort eingeben."
+        return False
 
-    if any(hmac.compare_digest(pw, adm) for adm in admin_pws):
-        return True, set(DATEINAMEN_MANNSCHAFTEN.keys()), "Admin-/App-Zugriff (alle Mannschaften)"
+    cloud_pws = _lade_cloud_passwoerter(toml_data, toml_quelle)
+    admin_secrets, team_secrets = _extrahiere_passwort_regeln(toml_data)
 
-    erlaubte: Set[str] = set()
-    for m_name, sec_pw in team_pws.items():
-        if hmac.compare_digest(pw, sec_pw):
-            erlaubte.add(m_name)
+    if rolle_key == "Admin":
+        if "Admin" in cloud_pws and _pruefe_passwort_eintrag(pw, cloud_pws["Admin"]):
+            return True
+        return any(hmac.compare_digest(pw, adm_pw) for adm_pw in admin_secrets)
 
-    if not erlaubte:
-        return False, set(), "Ungültiges Passwort."
+    if rolle_key in DATEINAMEN_MANNSCHAFTEN:
+        if rolle_key in cloud_pws:
+            return _pruefe_passwort_eintrag(pw, cloud_pws[rolle_key])
+        sec_pw = team_secrets.get(rolle_key, "")
+        return bool(sec_pw) and hmac.compare_digest(pw, sec_pw)
 
-    return True, erlaubte, f"Mannschaftszugriff: {', '.join(sorted(erlaubte))}"
+    return False
+
+
+def _ermittle_erlaubte_mannschaften(
+    eingabe_pw: str,
+    toml_data: Optional[dict] = None,
+    toml_quelle: Optional[str] = None,
+) -> Tuple[Optional[List[str]], Optional[str]]:
+    pw = str(eingabe_pw or "")
+    if not pw:
+        return None, None
+
+    alle_mannschaften = list(DATEINAMEN_MANNSCHAFTEN.keys())
+    cloud_pws = _lade_cloud_passwoerter(toml_data, toml_quelle)
+    admin_secrets, team_secrets = _extrahiere_passwort_regeln(toml_data)
+
+    if "Admin" in cloud_pws and _pruefe_passwort_eintrag(pw, cloud_pws["Admin"]):
+        return alle_mannschaften, "Admin"
+    if any(hmac.compare_digest(pw, adm_pw) for adm_pw in admin_secrets):
+        return alle_mannschaften, "Admin"
+
+    for m_name in alle_mannschaften:
+        if m_name in cloud_pws:
+            if _pruefe_passwort_eintrag(pw, cloud_pws[m_name]):
+                return [m_name], m_name
+        else:
+            sec_pw = team_secrets.get(m_name, "")
+            if sec_pw and hmac.compare_digest(pw, sec_pw):
+                return [m_name], m_name
+
+    return None, None
+
+
+def _abmelden() -> None:
+    for key in [
+        "passwort_korrekt",
+        "erlaubte_mannschaften",
+        "login_rolle",
+        "auth_freigegeben_teams",
+        "auth_status_text",
+        "pw_input_webapp",
+        "login_pw_input",
+    ]:
+        st.session_state.pop(key, None)
+    st.rerun()
+
+
+def _pruefe_einstiegs_passwort(
+    toml_data: Optional[dict] = None,
+    toml_quelle: Optional[str] = None,
+) -> bool:
+    alle_mannschaften = list(DATEINAMEN_MANNSCHAFTEN.keys())
+    admin_pws, team_pws = _extrahiere_passwort_regeln(toml_data)
+    cloud_pws = _lade_cloud_passwoerter(toml_data, toml_quelle)
+    hat_pw_schutz = bool(admin_pws or team_pws or cloud_pws)
+
+    if IS_LOCAL:
+        st.session_state["passwort_korrekt"] = True
+        st.session_state["erlaubte_mannschaften"] = alle_mannschaften
+        st.session_state["login_rolle"] = "Admin (Lokal)"
+        st.session_state["auth_freigegeben_teams"] = set(alle_mannschaften)
+        st.session_state["auth_status_text"] = "Admin-Zugriff (Lokal – alle Mannschaften)"
+        return True
+
+    if not hat_pw_schutz:
+        st.session_state["passwort_korrekt"] = True
+        st.session_state["erlaubte_mannschaften"] = alle_mannschaften
+        st.session_state["login_rolle"] = "Admin (Ohne Passwort)"
+        st.session_state["auth_freigegeben_teams"] = set(alle_mannschaften)
+        st.session_state["auth_status_text"] = "Kein Passwort in secrets.toml hinterlegt"
+        return True
+
+    if st.session_state.get("passwort_korrekt", False) and st.session_state.get("erlaubte_mannschaften"):
+        return True
+
+    st.title("🔒 Pétanque Liga – Spieltagsauswertung")
+    st.markdown("Bitte geben Sie Ihr Mannschafts- oder Admin-Passwort ein, um das Auswertungstool zu starten.")
+
+    eingabe = st.text_input("Passwort", type="password", key="login_pw_input")
+
+    if st.button("Anmelden", type="primary"):
+        erlaubte, rolle = _ermittle_erlaubte_mannschaften(eingabe, toml_data, toml_quelle)
+        if erlaubte and rolle:
+            st.session_state["passwort_korrekt"] = True
+            st.session_state["erlaubte_mannschaften"] = erlaubte
+            st.session_state["login_rolle"] = rolle
+            st.session_state["auth_freigegeben_teams"] = set(erlaubte)
+            if rolle == "Admin":
+                st.session_state["auth_status_text"] = "Admin-Zugriff (alle Mannschaften)"
+            else:
+                st.session_state["auth_status_text"] = f"Mannschaftszugriff: {rolle}"
+            st.rerun()
+        else:
+            st.error("❌ Falsches Passwort oder keine Mannschaft zugeordnet. Bitte erneut versuchen.")
+
+    return False
 
 
 def _fetch_hidrive(url: str, cfg: Dict[str, str]) -> Optional[bytes]:
@@ -480,39 +689,26 @@ def _erstelle_excel_bytes(df_beg: pd.DataFrame, df_fmt: pd.DataFrame, df_sp: pd.
 
 def run_webapp() -> None:
     st.set_page_config(page_title="Pétanque Liga – Spieltagsauswertung", layout="wide")
-    st.title("Pétanque Liga – Spieltagsauswertung")
 
     toml_data, toml_quelle = _lade_toml_daten()
-    admin_pws, team_pws = _extrahiere_passwort_regeln(toml_data)
-    hat_pw_schutz = bool(admin_pws or team_pws)
+    if not _pruefe_einstiegs_passwort(toml_data, toml_quelle):
+        st.stop()
 
-    if "auth_freigegeben_teams" not in st.session_state:
-        st.session_state["auth_freigegeben_teams"] = set() if hat_pw_schutz else set(DATEINAMEN_MANNSCHAFTEN.keys())
-        st.session_state["auth_status_text"] = "" if hat_pw_schutz else "Kein Passwort in secrets.toml hinterlegt"
+    st.title("Pétanque Liga – Spieltagsauswertung")
+
+    erlaubte_mannschaften = [
+        m for m in st.session_state.get("erlaubte_mannschaften", [])
+        if m in DATEINAMEN_MANNSCHAFTEN
+    ]
+    if not erlaubte_mannschaften:
+        _abmelden()
+
+    aktuelle_rolle = st.session_state.get("login_rolle", "")
+    ist_admin_modus = aktuelle_rolle in {"Admin", "Admin (Lokal)"}
+    cloud_pws_aktuell = _lade_cloud_passwoerter(toml_data, toml_quelle)
 
     with st.sidebar:
         st.header("Zugang & Datenquelle")
-        if hat_pw_schutz:
-            pw_input = st.text_input("Passwort", type="password", key="pw_input_webapp")
-            col_login, col_logout = st.columns(2)
-            with col_login:
-                if st.button("Anmelden", use_container_width=True):
-                    ok, teams, info = _pruefe_passwort(pw_input, admin_pws, team_pws)
-                    if ok:
-                        st.session_state["auth_freigegeben_teams"] = teams
-                        st.session_state["auth_status_text"] = info
-                    else:
-                        st.error(info)
-            with col_logout:
-                if st.button("Abmelden", use_container_width=True):
-                    st.session_state["auth_freigegeben_teams"] = set()
-                    st.session_state["auth_status_text"] = ""
-
-        erlaubte_teams: Set[str] = st.session_state.get("auth_freigegeben_teams", set())
-        if hat_pw_schutz and not erlaubte_teams:
-            st.warning("Bitte Passwort eingeben, um auf Mannschaftsdaten zuzugreifen.")
-            st.stop()
-
         if st.session_state.get("auth_status_text"):
             st.success(st.session_state["auth_status_text"])
 
@@ -529,15 +725,90 @@ def run_webapp() -> None:
         downloads_pfad_str = st.text_input("Lokaler Downloads-Ordner", value=str(Path.home() / "Downloads"))
         downloads_dir = Path(downloads_pfad_str.strip() or str(Path.home() / "Downloads"))
 
-        verfuegbare_mannschaften = [m for m in DATEINAMEN_MANNSCHAFTEN.keys() if m in erlaubte_teams]
-        gewaehlte_mannschaften = st.multiselect(
-            "Mannschaften",
-            options=verfuegbare_mannschaften,
-            default=verfuegbare_mannschaften,
-        )
+        if len(erlaubte_mannschaften) == 1:
+            gewaehlte_mannschaften = list(erlaubte_mannschaften)
+            st.markdown(f"**Mannschaft:** {gewaehlte_mannschaften[0]}")
+        else:
+            gewaehlte_mannschaften = st.multiselect(
+                "Mannschaften",
+                options=erlaubte_mannschaften,
+                default=erlaubte_mannschaften,
+            )
+
         spielart_wahl = st.selectbox("Spielart", options=["Liga", "Alle"] + SPIELART_OPTIONEN, index=0)
         jahr_text = st.text_input("Jahr (optional, z. B. 2026)", value="")
         jahr_filter: Optional[int] = int(jahr_text.strip()) if jahr_text.strip().isdigit() else None
+
+        with st.expander("🔑 Einstiegspasswort ändern", expanded=False):
+            st.caption(f"Eigene Passwortdatei: `{PASSWORT_DATEINAME_HIDRIVE}`")
+            if ist_admin_modus:
+                ziel_optionen = ["Admin"] + list(DATEINAMEN_MANNSCHAFTEN.keys())
+                ziel_rolle = st.selectbox(
+                    "Zugang auswählen",
+                    options=ziel_optionen,
+                    index=0,
+                    key="pw_ausw_ziel_rolle",
+                )
+                st.caption("Hinweis: Das Admin-Passwort aus den Streamlit Secrets bleibt zusätzlich als Notfall-Zugang aktiv.")
+            else:
+                ziel_rolle = aktuelle_rolle if aktuelle_rolle in DATEINAMEN_MANNSCHAFTEN else erlaubte_mannschaften[0]
+                st.caption(f"Passwort ändern für: **{ziel_rolle}**")
+
+            braucht_altes_pw = not (ist_admin_modus and ziel_rolle != "Admin")
+            if braucht_altes_pw:
+                altes_pw = st.text_input("Aktuelles Passwort", type="password", key="pw_ausw_alt")
+            else:
+                altes_pw = ""
+
+            neues_pw_1 = st.text_input("Neues Passwort (mind. 6 Zeichen)", type="password", key="pw_ausw_neu_1")
+            neues_pw_2 = st.text_input("Neues Passwort wiederholen", type="password", key="pw_ausw_neu_2")
+
+            if st.button(
+                "💾 Neues Passwort speichern",
+                width="stretch",
+                help=f"Speichert das neue Passwort verschlüsselt in '{PASSWORT_DATEINAME_HIDRIVE}' auf IONOS HiDrive.",
+                key="btn_ausw_save_pw",
+            ):
+                pw1_val = str(neues_pw_1 or "")
+                pw2_val = str(neues_pw_2 or "")
+                if braucht_altes_pw and not _pruefe_zugang_fuer_rolle(ziel_rolle, altes_pw, toml_data, toml_quelle):
+                    st.error("❌ Das aktuelle Passwort ist nicht korrekt.")
+                elif len(pw1_val.strip()) < 6:
+                    st.error(
+                        f"❌ Das neue Passwort muss mindestens 6 Zeichen lang sein "
+                        f"(erkannt: {len(pw1_val)} Zeichen / {len(pw1_val.strip())} ohne Leerzeichen)."
+                    )
+                elif pw1_val != pw2_val:
+                    st.error("❌ Die beiden neuen Passwörter stimmen nicht überein.")
+                else:
+                    daten_neu = dict(cloud_pws_aktuell)
+                    daten_neu[ziel_rolle] = _erstelle_passwort_eintrag(pw1_val.strip())
+                    ok_pw, msg_pw = _speichere_cloud_passwoerter(daten_neu, toml_data, toml_quelle)
+                    if ok_pw:
+                        st.success(f"✅ {msg_pw}")
+                        st.rerun()
+                    else:
+                        st.error(f"❌ {msg_pw}")
+
+            if ist_admin_modus and ziel_rolle in cloud_pws_aktuell:
+                if st.button(
+                    "↩️ Auf Secrets-Standard zurücksetzen",
+                    width="stretch",
+                    help="Entfernt das überschriebene Cloud-Passwort und nutzt wieder den Wert aus den Streamlit Secrets.",
+                    key="btn_ausw_reset_pw",
+                ):
+                    daten_reset = dict(cloud_pws_aktuell)
+                    daten_reset.pop(ziel_rolle, None)
+                    ok_rst, msg_rst = _speichere_cloud_passwoerter(daten_reset, toml_data, toml_quelle)
+                    if ok_rst:
+                        st.success(f"✅ {ziel_rolle} auf Standard-Passwort aus Secrets zurückgesetzt.")
+                        st.rerun()
+                    else:
+                        st.error(f"❌ {msg_rst}")
+
+        if not IS_LOCAL:
+            if st.button("🚪 Abmelden", width="stretch", key="btn_ausw_logout"):
+                _abmelden()
 
     if not gewaehlte_mannschaften:
         st.info("Bitte links mindestens eine Mannschaft auswählen.")
@@ -580,15 +851,15 @@ def run_webapp() -> None:
 
     with tab1:
         st.subheader("Begegnungsübersicht")
-        st.dataframe(df_beg, use_container_width=True, hide_index=True)
+        st.dataframe(df_beg, width="stretch", hide_index=True)
 
     with tab2:
         st.subheader("Formatvergleich (Triplette vs. Doublette)")
-        st.dataframe(df_fmt, use_container_width=True, hide_index=True)
+        st.dataframe(df_fmt, width="stretch", hide_index=True)
 
     with tab3:
         st.subheader("Spielerstatistik")
-        st.dataframe(df_sp, use_container_width=True, hide_index=True)
+        st.dataframe(df_sp, width="stretch", hide_index=True)
 
     excel_bytes = _erstelle_excel_bytes(df_beg, df_fmt, df_sp)
     dateiname_export = f"Spieltage_Auswertung_{datetime.now().strftime('%Y-%m-%d_%H-%M')}.xlsx"
