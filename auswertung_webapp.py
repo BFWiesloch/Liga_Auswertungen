@@ -709,22 +709,9 @@ def run_webapp() -> None:
     cloud_pws_aktuell = _lade_cloud_passwoerter(toml_data, toml_quelle)
 
     with st.sidebar:
-        st.header("Zugang & Datenquelle")
+        st.header("Zugang & Filter")
         if st.session_state.get("auth_status_text"):
             st.success(st.session_state["auth_status_text"])
-
-        quelle_wahl = st.selectbox(
-            "Datenquelle",
-            options=["auto", "hidrive", "local"],
-            format_func=lambda x: {
-                "auto": "Auto (HiDrive mit lokalem Fallback)",
-                "hidrive": "IONOS HiDrive",
-                "local": "Lokaler Downloads-Ordner",
-            }[x],
-            index=0,
-        )
-        downloads_pfad_str = st.text_input("Lokaler Downloads-Ordner", value=str(Path.home() / "Downloads"))
-        downloads_dir = Path(downloads_pfad_str.strip() or str(Path.home() / "Downloads"))
 
         if len(erlaubte_mannschaften) == 1:
             gewaehlte_mannschaften = list(erlaubte_mannschaften)
@@ -739,6 +726,24 @@ def run_webapp() -> None:
         spielart_wahl = st.selectbox("Spielart", options=["Liga", "Alle"] + SPIELART_OPTIONEN, index=0)
         jahr_text = st.text_input("Jahr (optional, z. B. 2026)", value="")
         jahr_filter: Optional[int] = int(jahr_text.strip()) if jahr_text.strip().isdigit() else None
+
+        st.divider()
+
+        with st.expander("📂 Datenquelle & Ordner", expanded=False):
+            quelle_wahl = st.selectbox(
+                "Datenquelle",
+                options=["auto", "hidrive", "local"],
+                format_func=lambda x: {
+                    "auto": "Auto (HiDrive mit lokalem Fallback)",
+                    "hidrive": "IONOS HiDrive",
+                    "local": "Lokaler Downloads-Ordner",
+                }[x],
+                index=0,
+            )
+            downloads_pfad_str = st.text_input("Lokaler Downloads-Ordner", value=str(Path.home() / "Downloads"))
+            downloads_dir = Path(downloads_pfad_str.strip() or str(Path.home() / "Downloads"))
+
+        st.divider()
 
         with st.expander("🔑 Einstiegspasswort ändern", expanded=bool(st.session_state.get("pw_ausw_feedback"))):
             st.caption(f"Eigene Passwortdatei: `{PASSWORT_DATEINAME_HIDRIVE}`")
@@ -824,6 +829,7 @@ def run_webapp() -> None:
                     st.error(text)
 
         if not IS_LOCAL:
+            st.divider()
             if st.button("🚪 Abmelden", width="stretch", key="btn_ausw_logout"):
                 _abmelden()
 
