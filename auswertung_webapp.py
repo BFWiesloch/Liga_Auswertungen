@@ -722,14 +722,6 @@ def run_webapp() -> None:
                 default=erlaubte_mannschaften,
             )
 
-        st.markdown("**Filter**")
-        with st.expander("Spielart & Jahr", expanded=False):
-            spielart_wahl = st.selectbox("Spielart", options=["Alle"] + SPIELART_OPTIONEN, index=0)
-            jahr_text = st.text_input("Jahr (optional, z. B. 2026)", value="")
-            jahr_filter: Optional[int] = int(jahr_text.strip()) if jahr_text.strip().isdigit() else None
-
-        st.divider()
-
         with st.expander("📂 Datenquelle & Ordner", expanded=False):
             quelle_wahl = st.selectbox(
                 "Datenquelle",
@@ -743,6 +735,14 @@ def run_webapp() -> None:
             )
             downloads_pfad_str = st.text_input("Lokaler Downloads-Ordner", value=str(Path.home() / "Downloads"))
             downloads_dir = Path(downloads_pfad_str.strip() or str(Path.home() / "Downloads"))
+
+        st.divider()
+
+        st.markdown("**Filter**")
+        with st.expander("Spielart & Jahr", expanded=False):
+            spielart_wahl = st.selectbox("Spielart", options=["Alle"] + SPIELART_OPTIONEN, index=0)
+            jahr_text = st.text_input("Jahr (optional, z. B. 2026)", value="")
+            jahr_filter: Optional[int] = int(jahr_text.strip()) if jahr_text.strip().isdigit() else None
 
         st.divider()
 
