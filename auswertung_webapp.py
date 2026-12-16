@@ -6,6 +6,7 @@ import os
 import platform
 import re
 import secrets
+import time
 import urllib.parse
 from datetime import datetime
 from pathlib import Path
@@ -35,6 +36,20 @@ DATEINAMEN_MANNSCHAFTEN: Dict[str, str] = {
 PASSWORT_DATEINAME_HIDRIVE = "Auswertungen_Passwoerter.json"
 PASSWORT_DATEI_LOKAL = os.path.join(LOKALER_DOWNLOAD_PFAD, PASSWORT_DATEINAME_HIDRIVE)
 PBKDF2_ITERATIONEN = 200_000
+
+LOGIN_MAX_FEHLVERSUCHE = 5
+LOGIN_SPERRE_BASIS_SEKUNDEN = 120
+LOGIN_SPERRE_MAX_SEKUNDEN = 30 * 60
+LOGIN_SCHUTZ_KEYS: Set[str] = {
+    "login_fehlversuche",
+    "login_sperre_bis",
+    "login_sperre_stufe",
+}
+
+
+def _berechne_sperrdauer_sekunden(eskalationsstufe: int) -> int:
+    sperre = LOGIN_SPERRE_BASIS_SEKUNDEN * (2 ** max(0, eskalationsstufe))
+    return min(sperre, LOGIN_SPERRE_MAX_SEKUNDEN)
 
 
 def _normalisiere_datum_str(val) -> str:
@@ -388,17 +403,12 @@ def _ermittle_erlaubte_mannschaften(
 
 
 def _abmelden() -> None:
-    for key in [
-        "passwort_korrekt",
-        "erlaubte_mannschaften",
-        "login_rolle",
-        "auth_freigegeben_teams",
-        "auth_status_text",
-        "pw_input_webapp",
-        "login_pw_input",
-        "pw_ausw_feedback",
-    ]:
-        st.session_state.pop(key, None)
+    keys_zum_loeschen = [
+        key for key in st.session_state.keys()
+        if key not in LOGIN_SCHUTZ_KEYS
+    ]
+    for key in keys_zum_loeschen:
+        del st.session_state[key]
     st.rerun()
 
 
@@ -430,14 +440,54 @@ def _pruefe_einstiegs_passwort(
     if st.session_state.get("passwort_korrekt", False) and st.session_state.get("erlaubte_mannschaften"):
         return True
 
+    st.session_state.setdefault("login_fehlversuche", 0)
+    st.session_state.setdefault("login_sperre_bis", 0.0)
+    st.session_state.setdefault("login_sperre_stufe", 0)
+    st.session_state.setdefault("login_pw_feld_nr", 0)
+
     st.title("🔒 Pétanque Liga – Spieltagsauswertung")
     st.markdown("Bitte geben Sie Ihr Mannschafts- oder Admin-Passwort ein, um das Auswertungstool zu starten.")
 
-    eingabe = st.text_input("Passwort", type="password", key="login_pw_input")
+    jetzt = time.monotonic()
+    sperre_bis = float(st.session_state.get("login_sperre_bis", 0.0))
+    ist_gesperrt = jetzt < sperre_bis
 
-    if st.button("Anmelden", type="primary"):
+    if ist_gesperrt:
+        rest_sek = int(sperre_bis - jetzt) + 1
+        minuten, sekunden = divmod(rest_sek, 60)
+        st.error(
+            f"🚫 Zu viele Fehlversuche. Der Login ist aktuell für "
+            f"{minuten} Min. {sekunden:02d} Sek. gesperrt."
+        )
+    elif sperre_bis > 0.0:
+        st.session_state["login_sperre_bis"] = 0.0
+
+    pw_feld_key = f"login_pw_input_{st.session_state['login_pw_feld_nr']}"
+    eingabe = st.text_input(
+        "Passwort",
+        type="password",
+        key=pw_feld_key,
+        disabled=ist_gesperrt,
+    )
+
+    if st.button("Anmelden", type="primary", disabled=ist_gesperrt):
+        jetzt_klick = time.monotonic()
+        sperre_bis_klick = float(st.session_state.get("login_sperre_bis", 0.0))
+        if jetzt_klick < sperre_bis_klick:
+            rest_sek = int(sperre_bis_klick - jetzt_klick) + 1
+            minuten, sekunden = divmod(rest_sek, 60)
+            st.error(
+                f"🚫 Zu viele Fehlversuche. Der Login ist aktuell für "
+                f"{minuten} Min. {sekunden:02d} Sek. gesperrt."
+            )
+            return False
+
         erlaubte, rolle = _ermittle_erlaubte_mannschaften(eingabe, toml_data, toml_quelle)
         if erlaubte and rolle:
+            st.session_state["login_fehlversuche"] = 0
+            st.session_state["login_sperre_bis"] = 0.0
+            st.session_state["login_sperre_stufe"] = 0
+            st.session_state["login_pw_feld_nr"] = int(st.session_state.get("login_pw_feld_nr", 0)) + 1
             st.session_state["passwort_korrekt"] = True
             st.session_state["erlaubte_mannschaften"] = erlaubte
             st.session_state["login_rolle"] = rolle
@@ -447,8 +497,27 @@ def _pruefe_einstiegs_passwort(
             else:
                 st.session_state["auth_status_text"] = f"Mannschaftszugriff: {rolle}"
             st.rerun()
+
+        fehlversuche = int(st.session_state.get("login_fehlversuche", 0)) + 1
+        st.session_state["login_fehlversuche"] = fehlversuche
+        st.session_state["login_pw_feld_nr"] = int(st.session_state.get("login_pw_feld_nr", 0)) + 1
+
+        if fehlversuche >= LOGIN_MAX_FEHLVERSUCHE:
+            stufe = fehlversuche - LOGIN_MAX_FEHLVERSUCHE
+            sperrdauer = _berechne_sperrdauer_sekunden(stufe)
+            st.session_state["login_sperre_stufe"] = stufe
+            st.session_state["login_sperre_bis"] = jetzt_klick + sperrdauer
+            minuten = sperrdauer // 60
+            st.error(
+                f"❌ Falsches Passwort ({fehlversuche}. Fehlversuch). "
+                f"Login für {minuten} Minuten gesperrt."
+            )
         else:
-            st.error("❌ Falsches Passwort oder keine Mannschaft zugeordnet. Bitte erneut versuchen.")
+            verbleibend = LOGIN_MAX_FEHLVERSUCHE - fehlversuche
+            st.warning(
+                f"❌ Falsches Passwort ({fehlversuche}. Fehlversuch). "
+                f"Noch {verbleibend} Versuch(e) bis zur 2-Minuten-Sperre."
+            )
 
     return False
 
