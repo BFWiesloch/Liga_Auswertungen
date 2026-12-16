@@ -715,7 +715,6 @@ def run_webapp() -> None:
 
         if len(erlaubte_mannschaften) == 1:
             gewaehlte_mannschaften = list(erlaubte_mannschaften)
-            st.markdown(f"**Mannschaft:** {gewaehlte_mannschaften[0]}")
         else:
             gewaehlte_mannschaften = st.multiselect(
                 "Mannschaften",
@@ -723,9 +722,11 @@ def run_webapp() -> None:
                 default=erlaubte_mannschaften,
             )
 
-        spielart_wahl = st.selectbox("Spielart", options=["Alle"] + SPIELART_OPTIONEN, index=0)
-        jahr_text = st.text_input("Jahr (optional, z. B. 2026)", value="")
-        jahr_filter: Optional[int] = int(jahr_text.strip()) if jahr_text.strip().isdigit() else None
+        st.markdown("**Filter**")
+        with st.expander("Spielart & Jahr", expanded=False):
+            spielart_wahl = st.selectbox("Spielart", options=["Alle"] + SPIELART_OPTIONEN, index=0)
+            jahr_text = st.text_input("Jahr (optional, z. B. 2026)", value="")
+            jahr_filter: Optional[int] = int(jahr_text.strip()) if jahr_text.strip().isdigit() else None
 
         st.divider()
 
