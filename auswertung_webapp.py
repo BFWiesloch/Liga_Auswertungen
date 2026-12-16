@@ -396,6 +396,7 @@ def _abmelden() -> None:
         "auth_status_text",
         "pw_input_webapp",
         "login_pw_input",
+        "pw_ausw_feedback",
     ]:
         st.session_state.pop(key, None)
     st.rerun()
@@ -739,7 +740,7 @@ def run_webapp() -> None:
         jahr_text = st.text_input("Jahr (optional, z. B. 2026)", value="")
         jahr_filter: Optional[int] = int(jahr_text.strip()) if jahr_text.strip().isdigit() else None
 
-        with st.expander("🔑 Einstiegspasswort ändern", expanded=False):
+        with st.expander("🔑 Einstiegspasswort ändern", expanded=bool(st.session_state.get("pw_ausw_feedback"))):
             st.caption(f"Eigene Passwortdatei: `{PASSWORT_DATEINAME_HIDRIVE}`")
             if ist_admin_modus:
                 ziel_optionen = ["Admin"] + list(DATEINAMEN_MANNSCHAFTEN.keys())
@@ -769,26 +770,31 @@ def run_webapp() -> None:
                 help=f"Speichert das neue Passwort verschlüsselt in '{PASSWORT_DATEINAME_HIDRIVE}' auf IONOS HiDrive.",
                 key="btn_ausw_save_pw",
             ):
-                pw1_val = str(neues_pw_1 or "")
-                pw2_val = str(neues_pw_2 or "")
-                if braucht_altes_pw and not _pruefe_zugang_fuer_rolle(ziel_rolle, altes_pw, toml_data, toml_quelle):
-                    st.error("❌ Das aktuelle Passwort ist nicht korrekt.")
+                pw1_val = str(st.session_state.get("pw_ausw_neu_1", neues_pw_1) or "")
+                pw2_val = str(st.session_state.get("pw_ausw_neu_2", neues_pw_2) or "")
+                alt_val = str(st.session_state.get("pw_ausw_alt", altes_pw) or "") if braucht_altes_pw else ""
+
+                if braucht_altes_pw and not _pruefe_zugang_fuer_rolle(ziel_rolle, alt_val, toml_data, toml_quelle):
+                    st.session_state["pw_ausw_feedback"] = ("error", "❌ Das aktuelle Passwort ist nicht korrekt.")
                 elif len(pw1_val.strip()) < 6:
-                    st.error(
+                    st.session_state["pw_ausw_feedback"] = (
+                        "error",
                         f"❌ Das neue Passwort muss mindestens 6 Zeichen lang sein "
-                        f"(erkannt: {len(pw1_val)} Zeichen / {len(pw1_val.strip())} ohne Leerzeichen)."
+                        f"(erkannt: {len(pw1_val)} Zeichen / {len(pw1_val.strip())} ohne Leerzeichen).",
                     )
                 elif pw1_val != pw2_val:
-                    st.error("❌ Die beiden neuen Passwörter stimmen nicht überein.")
+                    st.session_state["pw_ausw_feedback"] = ("error", "❌ Die beiden neuen Passwörter stimmen nicht überein.")
                 else:
                     daten_neu = dict(cloud_pws_aktuell)
                     daten_neu[ziel_rolle] = _erstelle_passwort_eintrag(pw1_val.strip())
                     ok_pw, msg_pw = _speichere_cloud_passwoerter(daten_neu, toml_data, toml_quelle)
                     if ok_pw:
-                        st.success(f"✅ {msg_pw}")
+                        for k in ["pw_ausw_alt", "pw_ausw_neu_1", "pw_ausw_neu_2"]:
+                            st.session_state.pop(k, None)
+                        st.session_state["pw_ausw_feedback"] = ("success", f"✅ {msg_pw}")
                         st.rerun()
                     else:
-                        st.error(f"❌ {msg_pw}")
+                        st.session_state["pw_ausw_feedback"] = ("error", f"❌ {msg_pw}")
 
             if ist_admin_modus and ziel_rolle in cloud_pws_aktuell:
                 if st.button(
@@ -801,10 +807,21 @@ def run_webapp() -> None:
                     daten_reset.pop(ziel_rolle, None)
                     ok_rst, msg_rst = _speichere_cloud_passwoerter(daten_reset, toml_data, toml_quelle)
                     if ok_rst:
-                        st.success(f"✅ {ziel_rolle} auf Standard-Passwort aus Secrets zurückgesetzt.")
+                        st.session_state["pw_ausw_feedback"] = (
+                            "success",
+                            f"✅ {ziel_rolle} auf Standard-Passwort aus Secrets zurückgesetzt.",
+                        )
                         st.rerun()
                     else:
-                        st.error(f"❌ {msg_rst}")
+                        st.session_state["pw_ausw_feedback"] = ("error", f"❌ {msg_rst}")
+
+            fb = st.session_state.pop("pw_ausw_feedback", None)
+            if isinstance(fb, tuple) and len(fb) == 2:
+                kind, text = fb
+                if kind == "success":
+                    st.success(text)
+                else:
+                    st.error(text)
 
         if not IS_LOCAL:
             if st.button("🚪 Abmelden", width="stretch", key="btn_ausw_logout"):
