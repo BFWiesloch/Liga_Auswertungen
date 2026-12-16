@@ -3,3 +3,4 @@ Spieltage_Auswertung_*.xlsx
 venv/
 .venv/
 __pycache__/
+*.docx
