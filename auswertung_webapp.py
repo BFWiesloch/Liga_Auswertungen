@@ -829,7 +829,6 @@ def run_webapp() -> None:
                     st.error(text)
 
         if not IS_LOCAL:
-            st.divider()
             if st.button("🚪 Abmelden", width="stretch", key="btn_ausw_logout"):
                 _abmelden()
 
