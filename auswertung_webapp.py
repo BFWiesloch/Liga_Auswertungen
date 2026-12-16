@@ -723,7 +723,7 @@ def run_webapp() -> None:
                 default=erlaubte_mannschaften,
             )
 
-        spielart_wahl = st.selectbox("Spielart", options=["Liga", "Alle"] + SPIELART_OPTIONEN, index=0)
+        spielart_wahl = st.selectbox("Spielart", options=["Alle"] + SPIELART_OPTIONEN, index=0)
         jahr_text = st.text_input("Jahr (optional, z. B. 2026)", value="")
         jahr_filter: Optional[int] = int(jahr_text.strip()) if jahr_text.strip().isdigit() else None
 
