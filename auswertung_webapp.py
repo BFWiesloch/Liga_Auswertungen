@@ -594,9 +594,9 @@ def auswerten_spieltage(
     df: pd.DataFrame,
     spielart_filter: Optional[str] = None,
     jahr_filter: Optional[int] = None,
-) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     if df.empty:
-        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
     work = df.copy()
     if spielart_filter and spielart_filter != "Alle":
@@ -605,7 +605,7 @@ def auswerten_spieltage(
         work = work[work["Datum"].str.startswith(f"{jahr_filter:04d}-")]
 
     if work.empty:
-        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
     beg_rows = []
     for (m_name, dat, art, b_nr), grp in work.groupby(["Mannschaft", "Datum", "Spielart", "Begegnung_Nr"], sort=True):
@@ -645,6 +645,44 @@ def auswerten_spieltage(
         })
     df_begegnungen = pd.DataFrame(beg_rows)
 
+    # Formkurve / Zeitverlauf (auf Basis der Begegnungen chronologisch je Mannschaft)
+    df_formkurve = pd.DataFrame()
+    if not df_begegnungen.empty:
+        fk = df_begegnungen.sort_values(
+            by=["Mannschaft", "Datum", "Begegnung"],
+            ascending=[True, True, True],
+        ).copy()
+        fk["Partien_Gewertet"] = fk["Spiele_Gew"] + fk["Spiele_Verl"]
+        fk["Siegquote_%"] = np.where(
+            fk["Partien_Gewertet"] > 0,
+            np.round((fk["Spiele_Gew"] / fk["Partien_Gewertet"]) * 100.0, 1),
+            0.0,
+        )
+        fk["Kum_Siege"] = fk.groupby("Mannschaft")["Spiele_Gew"].cumsum()
+        fk["Kum_Niederlagen"] = fk.groupby("Mannschaft")["Spiele_Verl"].cumsum()
+        fk["Kum_Punkte_Diff"] = fk.groupby("Mannschaft")["Punkte_Diff"].cumsum()
+        fk["Spieltag_Label"] = fk["Datum"].astype(str) + " (B" + fk["Begegnung"].astype(str) + ")"
+        df_formkurve = fk[
+            [
+                "Mannschaft",
+                "Datum",
+                "Begegnung",
+                "Spieltag_Label",
+                "Spielart",
+                "Gegner",
+                "Partien_Gewertet",
+                "Spiele_Gew",
+                "Spiele_Verl",
+                "Siegquote_%",
+                "Punkte_Eigen",
+                "Punkte_Gegner",
+                "Punkte_Diff",
+                "Kum_Siege",
+                "Kum_Niederlagen",
+                "Kum_Punkte_Diff",
+            ]
+        ].reset_index(drop=True)
+
     work_fmt = work.copy()
     work_fmt["Format"] = work_fmt["Team"].apply(
         lambda t: "Triplette" if str(t).startswith("T") else ("Doublette" if str(t).startswith("D") else "Sonstiges")
@@ -682,6 +720,7 @@ def auswerten_spieltage(
     df_formate = pd.DataFrame(fmt_rows)
 
     spieler_stats: Dict[Tuple[str, str], Dict[str, int]] = {}
+    kombi_stats: Dict[Tuple[str, str, Tuple[str, ...]], Dict[str, object]] = {}
 
     def _get_entry(m_name: str, sp_name: str) -> Dict[str, int]:
         key = (m_name, sp_name)
@@ -707,8 +746,9 @@ def auswerten_spieltage(
 
         pe = _normalisiere_punkte_optional(r.get("Punkte_Eigen"))
         pg = _normalisiere_punkte_optional(r.get("Punkte_Gegner"))
-        gewonnen = 1 if (pe is not None and pg is not None and pe > pg) else 0
-        verloren = 1 if (pe is not None and pg is not None and pg > pe) else 0
+        gewertet = pe is not None and pg is not None
+        gewonnen = 1 if (gewertet and pe > pg) else 0
+        verloren = 1 if (gewertet and pg > pe) else 0
 
         start_spieler = [
             str(r.get(c, "")).strip()
@@ -737,6 +777,41 @@ def auswerten_spieltage(
             ein_entry["Team_Siege"] += gewonnen
             ein_entry["Team_Niederlagen"] += verloren
 
+        # Zusammenspiel / Duos & Trios (nur benannte Spieler, inkl. Einwechsel-Formation)
+        aktive_spieler = list(start_spieler)
+        if ein_name and ein_name != ANONYM_PLATZHALTER:
+            if aus_name and aus_name in aktive_spieler:
+                aktive_spieler = [ein_name if s == aus_name else s for s in aktive_spieler]
+            elif ein_name not in aktive_spieler:
+                aktive_spieler.append(ein_name)
+
+        eindeutige_spieler = tuple(sorted(set(aktive_spieler)))
+        fmt_label = "Triplette" if is_t else ("Doublette" if is_d else "Sonstiges")
+        erforderliche_groesse = 3 if is_t else (2 if is_d else 2)
+
+        if len(eindeutige_spieler) >= erforderliche_groesse and fmt_label in {"Doublette", "Triplette"}:
+            k_key = (m_name, fmt_label, eindeutige_spieler)
+            if k_key not in kombi_stats:
+                kombi_stats[k_key] = {
+                    "Mannschaft": m_name,
+                    "Format": fmt_label,
+                    "Formation": " + ".join(eindeutige_spieler),
+                    "Einsaetze": 0,
+                    "Partien_Gewertet": 0,
+                    "Siege": 0,
+                    "Niederlagen": 0,
+                    "Punkte_Eigen": 0,
+                    "Punkte_Gegner": 0,
+                }
+            k_entry = kombi_stats[k_key]
+            k_entry["Einsaetze"] = int(k_entry["Einsaetze"]) + 1
+            if gewertet and pe is not None and pg is not None:
+                k_entry["Partien_Gewertet"] = int(k_entry["Partien_Gewertet"]) + 1
+                k_entry["Siege"] = int(k_entry["Siege"]) + gewonnen
+                k_entry["Niederlagen"] = int(k_entry["Niederlagen"]) + verloren
+                k_entry["Punkte_Eigen"] = int(k_entry["Punkte_Eigen"]) + pe
+                k_entry["Punkte_Gegner"] = int(k_entry["Punkte_Gegner"]) + pg
+
     df_spieler = pd.DataFrame(list(spieler_stats.values()))
     if not df_spieler.empty:
         df_spieler = df_spieler.sort_values(
@@ -744,15 +819,50 @@ def auswerten_spieltage(
             ascending=[True, False, False, True],
         ).reset_index(drop=True)
 
-    return df_begegnungen, df_formate, df_spieler
+    df_zusammenspiel = pd.DataFrame(list(kombi_stats.values()))
+    if not df_zusammenspiel.empty:
+        df_zusammenspiel["Siegquote_%"] = np.where(
+            df_zusammenspiel["Partien_Gewertet"] > 0,
+            np.round((df_zusammenspiel["Siege"] / df_zusammenspiel["Partien_Gewertet"]) * 100.0, 1),
+            0.0,
+        )
+        df_zusammenspiel["Punkte_Diff"] = df_zusammenspiel["Punkte_Eigen"] - df_zusammenspiel["Punkte_Gegner"]
+        df_zusammenspiel = df_zusammenspiel[
+            [
+                "Mannschaft",
+                "Format",
+                "Formation",
+                "Einsaetze",
+                "Partien_Gewertet",
+                "Siege",
+                "Niederlagen",
+                "Siegquote_%",
+                "Punkte_Eigen",
+                "Punkte_Gegner",
+                "Punkte_Diff",
+            ]
+        ].sort_values(
+            by=["Mannschaft", "Format", "Einsaetze", "Siege", "Punkte_Diff", "Formation"],
+            ascending=[True, True, False, False, False, True],
+        ).reset_index(drop=True)
+
+    return df_begegnungen, df_formate, df_spieler, df_formkurve, df_zusammenspiel
 
 
-def _erstelle_excel_bytes(df_beg: pd.DataFrame, df_fmt: pd.DataFrame, df_sp: pd.DataFrame) -> bytes:
+def _erstelle_excel_bytes(
+    df_beg: pd.DataFrame,
+    df_fmt: pd.DataFrame,
+    df_sp: pd.DataFrame,
+    df_fk: pd.DataFrame,
+    df_zus: pd.DataFrame,
+) -> bytes:
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
         df_beg.to_excel(writer, sheet_name="Begegnungen", index=False)
         df_fmt.to_excel(writer, sheet_name="Formate", index=False)
         df_sp.to_excel(writer, sheet_name="Spieler", index=False)
+        df_fk.to_excel(writer, sheet_name="Formkurve", index=False)
+        df_zus.to_excel(writer, sheet_name="Zusammenspiel", index=False)
     buf.seek(0)
     return buf.getvalue()
 
@@ -933,13 +1043,23 @@ def run_webapp() -> None:
         return
 
     df_gesamt = pd.concat(gesammelte_dfs, ignore_index=True)
-    df_beg, df_fmt, df_sp = auswerten_spieltage(df_gesamt, spielart_filter=spielart_wahl, jahr_filter=jahr_filter)
+    df_beg, df_fmt, df_sp, df_fk, df_zus = auswerten_spieltage(
+        df_gesamt,
+        spielart_filter=spielart_wahl,
+        jahr_filter=jahr_filter,
+    )
 
     if df_beg.empty and df_fmt.empty and df_sp.empty:
         st.info("Für die gewählten Filter (Spielart / Jahr) liegen keine Daten vor.")
         return
 
-    tab1, tab2, tab3 = st.tabs(["Begegnungen", "Formatvergleich", "Spielerstatistik"])
+    tab1, tab2, tab3, tab4, tab5 = st.tabs([
+        "Begegnungen",
+        "Formatvergleich",
+        "Spielerstatistik",
+        "Formkurve / Zeitverlauf",
+        "Zusammenspiel / Duos",
+    ])
 
     with tab1:
         st.subheader("Begegnungsübersicht")
@@ -953,7 +1073,54 @@ def run_webapp() -> None:
         st.subheader("Spielerstatistik")
         st.dataframe(df_sp, width="stretch", hide_index=True)
 
-    excel_bytes = _erstelle_excel_bytes(df_beg, df_fmt, df_sp)
+    with tab4:
+        st.subheader("Formkurve & Spieltagsverlauf")
+        if df_fk.empty:
+            st.info("Keine Verlaufsdaten für die gewählte Auswahl vorhanden.")
+        else:
+            col_c1, col_c2 = st.columns(2)
+            with col_c1:
+                st.markdown("**Siegquote (%) je Begegnung**")
+                piv_quote = df_fk.pivot_table(
+                    index="Spieltag_Label",
+                    columns="Mannschaft",
+                    values="Siegquote_%",
+                    aggfunc="mean",
+                )
+                st.line_chart(piv_quote)
+            with col_c2:
+                st.markdown("**Kumulierte Punktedifferenz**")
+                piv_diff = df_fk.pivot_table(
+                    index="Spieltag_Label",
+                    columns="Mannschaft",
+                    values="Kum_Punkte_Diff",
+                    aggfunc="last",
+                )
+                st.line_chart(piv_diff)
+
+            st.dataframe(
+                df_fk.drop(columns=["Spieltag_Label"]),
+                width="stretch",
+                hide_index=True,
+            )
+
+    with tab5:
+        st.subheader("Zusammenspiel (Doublette-Duos & Triplette-Blöcke)")
+        if df_zus.empty:
+            st.info("Keine vollständigen Doublette- oder Triplette-Formationen mit benannten Spielern vorhanden.")
+        else:
+            fmt_filter_zus = st.radio(
+                "Format filtern",
+                options=["Alle", "Doublette", "Triplette"],
+                horizontal=True,
+                key="zusammenspiel_fmt_filter",
+            )
+            df_zus_anzeige = (
+                df_zus if fmt_filter_zus == "Alle" else df_zus[df_zus["Format"] == fmt_filter_zus]
+            )
+            st.dataframe(df_zus_anzeige, width="stretch", hide_index=True)
+
+    excel_bytes = _erstelle_excel_bytes(df_beg, df_fmt, df_sp, df_fk, df_zus)
     dateiname_export = f"Spieltage_Auswertung_{datetime.now().strftime('%Y-%m-%d_%H-%M')}.xlsx"
     st.download_button(
         label="Auswertung als Excel (.xlsx) herunterladen",
